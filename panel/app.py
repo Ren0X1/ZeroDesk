@@ -21,6 +21,10 @@ Que hace (cada accion es un "trabajo" en un hilo aparte, de uno en uno):
 El candado de "una recarga al dia" lo pone recarga.py en el PC: por muchas
 veces que se pulse el boton, solo se cobra una.
 
+Recarga automatica (`programador`): de lunes a viernes a las 12:30 (el banco
+solo acepta de 12:00 a 17:00), un intento al dia y sin reintentos. Cuando el
+banco la rechaza, se para hasta el primer dia laborable del mes siguiente.
+
 Configuracion: .env junto a este fichero (ver .env.example).
 """
 import contextlib
@@ -38,7 +42,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -73,6 +77,11 @@ PC_KEY = os.path.expanduser(os.environ.get("PC_KEY", "~/.ssh/id_ed25519_pc"))
 PC_DIR = os.environ.get("PC_DIR", r"C:\Users\alex-\casaortega")
 BROADCAST = os.environ.get("WOL_BROADCAST", "192.168.100.255")
 IMPORTE = os.environ.get("IMPORTE", "10")
+# Recarga automatica: de lunes a viernes desde AUTO_HORA hasta AUTO_HASTA (la
+# ventana en la que el banco acepta el pago). Un intento al dia como mucho.
+AUTO_RECARGA = os.environ.get("AUTO_RECARGA", "1").strip().lower() in ("1", "true", "si", "sí", "on")
+AUTO_HORA = os.environ.get("AUTO_HORA", "12:30")
+AUTO_HASTA = os.environ.get("AUTO_HASTA", "17:00")
 TG_TOKEN = os.environ.get("TG_TOKEN", "")
 TG_CHAT_ID = os.environ.get("TG_CHAT_ID", "")
 
@@ -405,6 +414,11 @@ def monitor() -> None:
                 except Exception:
                     pass
 
+        try:
+            programador()
+        except Exception as exc:
+            evento("err", f"Recarga automática: error del programador ({exc})")
+
         if time.monotonic() - ultima_web >= CADA_WEBS:
             ultima_web = time.monotonic()
             comprobar_web("casaortega", "https://casaortega.com/es/")
@@ -693,7 +707,12 @@ def t_recargar(tr: Trabajo, simular: bool) -> None:
         tr.fin("ok", "Simulación correcta", "Recorrido completo verificado. Sin cargo.")
         evento("ok", "Simulación de recarga correcta (sin cargo)")
     elif codigo == 0:
-        guardar_estado(ultima=datetime.now().strftime("%Y-%m-%d %H:%M"), **({"saldo": saldo} if saldo else {}))
+        cambios = {"ultima": datetime.now().strftime("%Y-%m-%d %H:%M")}
+        if saldo:
+            cambios["saldo"] = saldo
+        guardar_estado(**cambios)
+        # Si el banco la acepta, el mes no estaba agotado: la automatica sigue.
+        quitar_estado("auto_parado")
         tr.paso("rec", "done", f"Saldo: {saldo} €" if saldo else "Completada", t2)
         tr.fin("ok", f"Recarga de {IMPORTE} € completada", f"Saldo: {saldo} €." if saldo else "")
         evento("ok", f"Recarga de {IMPORTE} €" + (f" · saldo {saldo} €" if saldo else ""))
@@ -708,6 +727,8 @@ def t_recargar(tr: Trabajo, simular: bool) -> None:
             detalle = "Sin cargo. Revisar el servicio SSH del PC."
         tr.fin("err", "Simulación fallida" if simular else "Recarga fallida", detalle)
         evento("err", ("Simulación" if simular else "Recarga") + f" fallida: {error or f'código {codigo}'}")
+        if not simular and error and "rechazado" in error:
+            parar_auto_hasta_mes_que_viene()
 
     if ya_encendido:
         tr.paso("off", "skip", "Estaba encendido: se mantiene")
@@ -881,6 +902,64 @@ def t_bot_actualizar(tr: Trabajo) -> None:
         evento("ok", f"Bot actualizado ({cambio})")
 
 
+# --- recarga automatica --------------------------------------------------------
+
+def quitar_estado(clave: str) -> None:
+    estado = leer_json(ESTADO, {})
+    if clave in estado:
+        del estado[clave]
+        escribir_json(ESTADO, estado)
+
+
+def _hecha_o_intentada(estado: dict, dia: str) -> bool:
+    return estado.get("auto_ultimo") == dia or (estado.get("ultima") or "").startswith(dia)
+
+
+def proxima_auto(estado: dict | None = None) -> str | None:
+    """'AAAA-MM-DD HH:MM' del proximo intento automatico, o None si esta apagada."""
+    if not AUTO_RECARGA:
+        return None
+    estado = leer_json(ESTADO, {}) if estado is None else estado
+    ahora = datetime.now()
+    d = ahora.date()
+    for _ in range(45):   # da para saltar un mes parado entero
+        dia = d.isoformat()
+        hoy_pasado = d == ahora.date() and (
+            _hecha_o_intentada(estado, dia) or ahora.strftime("%H:%M") >= AUTO_HASTA)
+        if d.weekday() < 5 and estado.get("auto_parado") != dia[:7] and not hoy_pasado:
+            return f"{dia} {AUTO_HORA}"
+        d += timedelta(days=1)
+    return None
+
+
+def parar_auto_hasta_mes_que_viene() -> None:
+    guardar_estado(auto_parado=datetime.now().strftime("%Y-%m"))
+    prox = proxima_auto()
+    cuando = f"el {prox[8:10]}/{prox[5:7]} a las {prox[11:]}" if prox else "el mes que viene"
+    evento("info", f"Recarga automática parada: el banco ha rechazado. Vuelve {cuando}")
+    telegram(f"⏸️ <b>{NOMBRE}</b>: el banco ha rechazado la recarga.\n"
+             f"La automática se para este mes y vuelve {cuando}.")
+
+
+def programador() -> None:
+    """Lo llama el monitor en cada vuelta: lanza la recarga del dia si toca."""
+    if not AUTO_RECARGA:
+        return
+    ahora = datetime.now()
+    hoy, hora = ahora.strftime("%Y-%m-%d"), ahora.strftime("%H:%M")
+    if ahora.weekday() > 4 or not (AUTO_HORA <= hora < AUTO_HASTA):
+        return
+    estado = leer_json(ESTADO, {})
+    if estado.get("auto_parado") == hoy[:7] or _hecha_o_intentada(estado, hoy):
+        return
+    if not cerrojo.acquire(blocking=False):
+        return   # hay otra operacion: se vuelve a mirar en la siguiente vuelta
+    # Se apunta ANTES de lanzar: pase lo que pase, hoy no se vuelve a intentar.
+    guardar_estado(auto_ultimo=hoy)
+    evento("info", f"Recarga automática de {IMPORTE} € en marcha")
+    lanzar(Trabajo("recargar", f"Recarga automática · {IMPORTE} €", PASOS_RECARGA), t_recargar, False)
+
+
 PASOS_RECARGA = [
     ("check", "Comprobar el PC", "Conexión SSH"),
     ("wol", "Encender el PC", "Wake on LAN"),
@@ -983,7 +1062,9 @@ def api_estado():
         ahora=int(time.time()),
         hoy=datetime.now().strftime("%Y-%m-%d"),
         servicios=servicios,
-        monedero={"saldo": estado.get("saldo"), "ultima": estado.get("ultima"), "importe": IMPORTE},
+        monedero={"saldo": estado.get("saldo"), "ultima": estado.get("ultima"), "importe": IMPORTE,
+                  "auto": {"activa": AUTO_RECARGA, "hora": AUTO_HORA, "proxima": proxima_auto(estado),
+                           "parado": estado.get("auto_parado")}},
         eventos=eventos[:30],
         trabajo=trabajo_actual.d if trabajo_actual else None,
         cada_pc=CADA_METRICAS,

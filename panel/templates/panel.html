@@ -129,6 +129,7 @@
           <span class="s-a"><button class="btn fantasma" id="s-simular" title="Todo el recorrido sin pagar">Simular</button><button class="btn acento" id="s-recargar">Recargar</button></span>
         </li>
       </ul>
+      <p class="nota" id="auto-nota"></p>
       <p class="nota">Si el PC está apagado se enciende para la recarga y se vuelve a apagar al terminar.</p>
     </section>
 
@@ -518,6 +519,10 @@ function pintarScripts(){
   $('s-recargar').textContent = hecha ? 'Hecha hoy' : `Recargar ${IMPORTE} €`;
   $('saldo').textContent = m.saldo ? m.saldo + ' €' : '';
   $('d-mon').textContent = `${IMPORTE} € con la Pluxee · última ${fechaRec(m.ultima)}`;
+  const a = m.auto || {};
+  $('auto-nota').textContent = !a.activa ? 'Recarga automática desactivada.'
+    : (a.parado ? 'Automática parada este mes (el banco rechazó). ' : `Automática: lunes a viernes a las ${a.hora}. `)
+      + (a.proxima ? `Próxima: ${fechaRec(a.proxima)}.` : '');
 }
 
 // --- terminal: operacion en curso o registro -------------------------------------------------
